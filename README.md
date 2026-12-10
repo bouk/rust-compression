@@ -36,13 +36,14 @@ let service = ServiceBuilder::new()
 
 ## Compression Rules
 
+The middleware compresses only responses whose `Content-Type` is `text/*`, or one of the other types nginx compresses with the recommended settings of NixOS (JSON, XML, JavaScript, WebAssembly, fonts, SVG and the like), Protobuf or gRPC-web.
+
 The middleware will **not** compress responses when:
 
 - No supported `Accept-Encoding` is present in the request
 - `Content-Encoding` header is already set
 - `Content-Range` header is present (range responses)
-- `Content-Type` is `image/*` (except `image/svg+xml`)
-- `Content-Type` is `application/grpc` (except `application/grpc-web`)
+- `Content-Type` is missing or is not one of the types above, such as video, audio, most images, archives or native gRPC
 - `Content-Length` is below the minimum size threshold
 
 The middleware will **always flush** after each chunk when:

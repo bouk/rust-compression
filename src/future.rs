@@ -69,7 +69,7 @@ fn wrap_response<B>(
     let dominated_codec = accepted_codec.filter(|_| {
         !has_content_encoding(&parts.headers)
             && !has_content_range(&parts.headers)
-            && !is_uncompressible_content_type(&parts.headers)
+            && is_compressible_content_type(&parts.headers)
             && !is_below_min_size(&parts.headers, min_size)
     });
 
@@ -137,28 +137,53 @@ fn add_vary_accept_encoding(headers: &mut header::HeaderMap) {
     );
 }
 
-/// Checks if the content type should not be compressed.
-fn is_uncompressible_content_type(headers: &header::HeaderMap) -> bool {
+/// Media types outside `text/*` that compress well: the `gzip_types` of nginx's recommended
+/// settings in NixOS, plus Protobuf and gRPC-web.
+const COMPRESSIBLE_TYPES: &[&str] = &[
+    "application/atom+xml",
+    "application/geo+json",
+    "application/grpc-web",
+    "application/grpc-web+proto",
+    "application/grpc-web-text",
+    "application/grpc-web-text+proto",
+    "application/javascript",
+    "application/json",
+    "application/ld+json",
+    "application/manifest+json",
+    "application/rdf+xml",
+    "application/vnd.ms-fontobject",
+    "application/wasm",
+    "application/x-protobuf",
+    "application/x-rss+xml",
+    "application/x-web-app-manifest+json",
+    "application/xhtml+xml",
+    "application/xliff+xml",
+    "application/xml",
+    "font/collection",
+    "font/otf",
+    "font/ttf",
+    "image/bmp",
+    "image/svg+xml",
+    "image/vnd.microsoft.icon",
+];
+
+/// Checks if the content type is text or another type that compresses well. Responses without a
+/// `Content-Type`, and types such as video, audio, most images, archives and native gRPC, are
+/// already compressed or are not worth compressing.
+fn is_compressible_content_type(headers: &header::HeaderMap) -> bool {
     let Some(content_type) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
     else {
         return false;
     };
-
-    // Skip all images except SVG
-    if content_type.starts_with("image/") {
-        return !content_type.starts_with("image/svg+xml");
-    }
-
-    // Skip native gRPC except gRPC-web: native gRPC clients do not decode HTTP
-    // Content-Encoding, and the request's Accept-Encoding may have been forwarded
-    // by a grpc-web proxy on behalf of a browser.
-    if content_type.starts_with("application/grpc") {
-        return !content_type.starts_with("application/grpc-web");
-    }
-
-    false
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("text/") || COMPRESSIBLE_TYPES.contains(&essence.as_str())
 }
 
 /// Checks if the content type requires always flushing (e.g., streaming).
@@ -185,7 +210,7 @@ mod tests {
     use crate::body::CompressState;
 
     fn make_response(body: &'static str) -> Response<&'static str> {
-        Response::new(body)
+        make_response_with_headers(body, [])
     }
 
     fn make_response_with_headers<I>(body: &'static str, headers: I) -> Response<&'static str>
@@ -193,6 +218,10 @@ mod tests {
         I: IntoIterator<Item = (&'static str, &'static str)>,
     {
         let mut response = Response::new(body);
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/plain"),
+        );
         for (name, value) in headers {
             response
                 .headers_mut()
@@ -458,6 +487,58 @@ mod tests {
 
     #[test]
     #[cfg(feature = "gzip")]
+    fn test_no_compress_video() {
+        let response = make_response_with_headers("MP4 data", [("content-type", "video/mp4")]);
+        let wrapped = wrap_response(response, Some(Codec::Gzip), 0);
+
+        assert!(matches!(
+            wrapped.body(),
+            crate::body::CompressionBody::Passthrough { .. }
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn test_no_compress_octet_stream() {
+        let response = make_response_with_headers(
+            "binary data",
+            [("content-type", "application/octet-stream")],
+        );
+        let wrapped = wrap_response(response, Some(Codec::Gzip), 0);
+
+        assert!(matches!(
+            wrapped.body(),
+            crate::body::CompressionBody::Passthrough { .. }
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn test_no_compress_without_content_type() {
+        let response = Response::new("hello world");
+        let wrapped = wrap_response(response, Some(Codec::Gzip), 0);
+
+        assert!(matches!(
+            wrapped.body(),
+            crate::body::CompressionBody::Passthrough { .. }
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
+    fn test_compress_listed_type_case_insensitive_with_parameters() {
+        let response =
+            make_response_with_headers("{}", [("content-type", "Application/JSON; charset=utf-8")]);
+        let wrapped = wrap_response(response, Some(Codec::Gzip), 0);
+
+        assert!(matches!(
+            wrapped.body(),
+            crate::body::CompressionBody::Compressed { .. }
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "gzip")]
     fn test_skip_application_grpc() {
         let response =
             make_response_with_headers("grpc data", [("content-type", "application/grpc")]);
@@ -552,7 +633,7 @@ mod tests {
         body: &'static str,
         status: http::StatusCode,
     ) -> Response<&'static str> {
-        let mut response = Response::new(body);
+        let mut response = make_response(body);
         *response.status_mut() = status;
         response
     }
